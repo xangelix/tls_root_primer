@@ -1,6 +1,6 @@
 [package]
 name = "tls_root_primer"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Lets Windows' automatic root update install the root a server's chain needs, for TLS clients (rustls and others) that verify chains themselves."
