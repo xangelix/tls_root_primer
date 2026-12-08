@@ -1,205 +1,258 @@
-use std::{
-    collections::HashSet,
-    io::{Read, Write},
-    net::{TcpStream, ToSocketAddrs},
-    time::Duration,
-};
+//! The Windows half: the certificate stores, read without changing them, and
+//! the Schannel handshake whose chain building lets Windows fetch a root.
 
-use native_tls::{HandshakeError, Protocol, TlsConnector};
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-#[cfg(windows)]
-use schannel::{cert_context::HashAlgorithm, cert_store::CertStore};
+use schannel::cert_context::{CertContext, HashAlgorithm, ValidUses};
+use schannel::cert_store::{CertStore, CertStoreBuilder};
+use schannel::schannel_cred::{Direction, SchannelCred};
+use schannel::tls_stream::{self, HandshakeError};
 
-use super::{PrimerError, Result};
+use crate::endpoint::Endpoint;
+use crate::net::{self, Bounded, CallerStream};
+use crate::run::{self, Attempt};
+use crate::{Error, ErrorKind, Fingerprint, Outcome, Primer, TrustState};
 
-/// Attempts to establish a TLS connection to trigger root installation.
-pub(super) fn try_prime_trust(touch_domains: &[&str]) -> Result<()> {
-    let connector = TlsConnector::builder()
-        .min_protocol_version(Some(Protocol::Tlsv12))
-        .build()?;
+/// The extended key usage a root must allow to anchor a TLS server's chain.
+const SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
+/// `ERROR_FILE_NOT_FOUND`: a system store that does not exist (opened read
+/// only, it is not created), which holds nothing.
+const ERROR_FILE_NOT_FOUND: i32 = 2;
 
-    let mut last_err: Option<PrimerError> = None;
+#[derive(Clone, Copy)]
+enum Location {
+    LocalMachine,
+    CurrentUser,
+}
 
-    if touch_domains.is_empty() {
-        tracing::warn!("no priming endpoints provided; cannot trigger Windows root install");
-        return Err(PrimerError::NoPrimingEndpoints);
+impl Location {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::LocalMachine => "local machine",
+            Self::CurrentUser => "current user",
+        }
     }
+}
 
-    let mut seen = HashSet::new();
-    for &domain in touch_domains
-        .iter()
-        .filter(|d| seen.insert(d.to_ascii_lowercase()))
-    {
-        let mut addrs = match (domain, 443).to_socket_addrs() {
-            Ok(addrs) => addrs.collect::<Vec<_>>(),
-            Err(e) => {
-                last_err = Some(PrimerError::DnsLookup {
-                    domain: domain.to_string(),
-                    source: e,
-                });
-                continue;
-            }
+/// Open a system store read-only; `None` when it does not exist.
+fn open(location: Location, store: &'static str) -> Result<Option<CertStore>, Error> {
+    let mut builder = CertStoreBuilder::new();
+    builder.read_only();
+    let opened = match location {
+        Location::LocalMachine => builder.open_local_machine(store),
+        Location::CurrentUser => builder.open_current_user(store),
+    };
+    match opened {
+        Ok(store) => Ok(Some(store)),
+        Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => Ok(None),
+        Err(error) => Err(store_error(location, store, error)),
+    }
+}
+
+fn store_error(location: Location, store: &str, error: io::Error) -> Error {
+    Error::new(
+        ErrorKind::CertStore,
+        format!("reading the {} {store} certificate store", location.name()),
+    )
+    .with_source(error)
+}
+
+/// The certificates of `store` whose SHA-256 is `root`.
+fn matching(
+    store: &CertStore,
+    root: &Fingerprint,
+    location: Location,
+    name: &str,
+) -> Result<Vec<CertContext>, Error> {
+    let mut found = Vec::new();
+    for cert in store.certs() {
+        let digest = cert
+            .fingerprint(HashAlgorithm::sha256())
+            .map_err(|error| store_error(location, name, error))?;
+        if digest.as_slice() == root.as_bytes() {
+            found.push(cert);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a root certificate can anchor a server's chain: allowed for server
+/// authentication (or for every use) and inside its validity period, the
+/// filter `rustls-native-certs` applies to the same store.
+fn anchors_servers(cert: &CertContext) -> io::Result<bool> {
+    let usable = match cert.valid_uses()? {
+        ValidUses::All => true,
+        ValidUses::Oids(oids) => oids.iter().any(|oid| oid == SERVER_AUTH),
+    };
+    Ok(usable && cert.is_time_valid()?)
+}
+
+pub(crate) fn trust_state(root: &Fingerprint) -> Result<TrustState, Error> {
+    // Disallowed wins, as in Windows' own chain building: a certificate there
+    // is distrusted whatever else holds it.
+    for location in [Location::LocalMachine, Location::CurrentUser] {
+        if let Some(store) = open(location, "Disallowed")?
+            && !matching(&store, root, location, "Disallowed")?.is_empty()
+        {
+            return Ok(TrustState::Distrusted);
+        }
+    }
+    // The current user's Root view: the user's own roots plus the machine's
+    // Root and AuthRoot stores and the roots Group Policy deploys. It is the
+    // store rustls-native-certs loads.
+    let location = Location::CurrentUser;
+    let Some(store) = open(location, "Root")? else {
+        return Ok(TrustState::NotTrusted);
+    };
+    for cert in matching(&store, root, location, "Root")? {
+        if anchors_servers(&cert).map_err(|error| store_error(location, "Root", error))? {
+            return Ok(TrustState::Trusted);
+        }
+    }
+    Ok(TrustState::NotTrusted)
+}
+
+/// Client credentials for the priming handshakes: Schannel's defaults (the
+/// protocol versions and suites this machine's policy enables), no client
+/// certificate.
+fn credentials() -> Result<SchannelCred, Error> {
+    SchannelCred::builder()
+        .acquire(Direction::Outbound)
+        .map_err(|error| {
+            Error::new(
+                ErrorKind::Credentials,
+                "acquiring Schannel client credentials",
+            )
+            .with_source(error)
+        })
+}
+
+/// One Schannel handshake with `server_name` over `stream`.
+///
+/// The handshake's own chain building (`CertGetCertificateChain`, which
+/// fetches a missing root when automatic root update is on) and Windows'
+/// SSL policy check give the verdict; it is recorded, then handed back to
+/// Schannel unchanged, so a rejected chain ends the handshake as Windows
+/// decided. An accepted handshake is closed at once (`close_notify`):
+/// nothing is sent over it.
+fn handshake<S: Read + Write>(
+    credentials: &SchannelCred,
+    server_name: &str,
+    stream: S,
+    deadline: Instant,
+) -> Attempt {
+    let verdict: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&verdict);
+    let mut builder = tls_stream::Builder::new();
+    builder.domain(server_name);
+    builder.verify_callback(move |validation| {
+        let result = validation.result();
+        let code = match &result {
+            Ok(()) => 0,
+            // A chain-policy error is an HRESULT (0x800B…): its bits as
+            // Windows wrote them.
+            Err(error) => error
+                .raw_os_error()
+                .map_or(u32::MAX, |code| u32::from_ne_bytes(code.to_ne_bytes())),
         };
-
-        // Prefer IPv4 first; avoids long timeouts on some dual-stack hosts.
-        addrs.sort_by_key(|a| a.is_ipv6());
-
-        if addrs.is_empty() {
-            last_err = Some(PrimerError::NoAddressesFound(domain.to_string()));
-            continue;
+        if let Ok(mut slot) = seen.lock() {
+            *slot = Some(code);
         }
-
-        for addr in addrs {
-            match try_connect(domain, addr, &connector) {
-                Ok(()) => {
-                    tracing::info!("Successfully primed trust via {domain} ({addr})");
-                    return Ok(()); // First success wins.
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
-                }
-            }
+        result
+    });
+    let handshake = builder.connect(credentials.clone(), stream);
+    let recorded = verdict.lock().ok().and_then(|slot| *slot);
+    match (handshake, recorded) {
+        (Ok(mut tls), Some(code)) => {
+            // Close politely; the server may already be gone, which changes
+            // nothing.
+            let _ = tls.shutdown();
+            let _ = tls.flush();
+            Attempt::Verdict(Outcome::from_verdict(code))
         }
-    }
-
-    Err(PrimerError::AllPrimingEndpointsFailed(Box::new(
-        last_err.unwrap_or(PrimerError::NoPrimingEndpoints),
-    )))
-}
-
-/// Performs a single connection and TLS handshake attempt.
-fn try_connect(domain: &str, addr: std::net::SocketAddr, connector: &TlsConnector) -> Result<()> {
-    const CONNECT_TIMEOUT_SECS: u64 = 10;
-    const IO_TIMEOUT_SECS: u64 = 10;
-
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .map_err(|e| PrimerError::TcpConnect { addr, source: e })?;
-    tcp.set_read_timeout(Some(Duration::from_secs(IO_TIMEOUT_SECS)))?;
-    tcp.set_write_timeout(Some(Duration::from_secs(IO_TIMEOUT_SECS)))?;
-
-    let mut tls = match connector.connect(domain, tcp) {
-        Ok(stream) => stream,
-        Err(e) => {
-            let err = match e {
-                // This is the expected error path for handshake failures.
-                HandshakeError::Failure(tls_error) => PrimerError::TlsHandshake {
-                    domain: domain.to_string(),
-                    addr,
-                    source: tls_error,
-                },
-                // This should not happen with a blocking stream, but we handle it defensively.
-                HandshakeError::WouldBlock(_) => PrimerError::TlsIo(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "unexpected WouldBlock during TLS handshake with a blocking stream",
-                )),
+        // A finished handshake always passed through the callback; without a
+        // recorded verdict nothing can be said about the chain.
+        (Ok(_), None) => Attempt::Failed(Error::new(
+            ErrorKind::Handshake,
+            "the TLS handshake finished without a chain verdict with",
+        )),
+        // The verdict was reached: whatever ended the handshake afterwards
+        // (Windows' own rejection, the server closing, the deadline) does
+        // not change it.
+        (Err(_), Some(code)) => Attempt::Verdict(Outcome::from_verdict(code)),
+        (Err(HandshakeError::Failure(error)), None) => {
+            let kind = if net::remaining(deadline).is_zero() {
+                ErrorKind::TimedOut
+            } else {
+                ErrorKind::Handshake
             };
-            return Err(err);
+            Attempt::Failed(Error::new(kind, "the TLS handshake failed with").with_source(error))
+        }
+        (Err(HandshakeError::Interrupted(_)), None) => Attempt::Failed(Error::new(
+            ErrorKind::Handshake,
+            "the TLS handshake stopped mid-way (a non-blocking stream?) with",
+        )),
+    }
+}
+
+/// One attempt at one address: connect, then the handshake, both held to the
+/// deadline.
+fn attempt(
+    primer: &Primer,
+    credentials: &SchannelCred,
+    endpoint: &Endpoint,
+    address: SocketAddr,
+    deadline: Instant,
+) -> Attempt {
+    let tcp = match net::connect(address, primer.connect_timeout, deadline) {
+        Ok(tcp) => tcp,
+        Err(error) => {
+            let kind = if net::remaining(deadline).is_zero() {
+                ErrorKind::TimedOut
+            } else {
+                ErrorKind::Connect
+            };
+            return Attempt::Failed(Error::new(kind, "connecting to").with_source(error));
         }
     };
-
-    // Nudge the channel to ensure the handshake completes. This is harmless.
-    write!(
-        tls,
-        "HEAD / HTTP/1.1\r\nHost: {domain}\r\nConnection: close\r\n\r\n"
-    )?;
-    let _ = tls.read(&mut [0u8; 1]);
-
-    Ok(())
+    let _ = tcp.set_nodelay(true);
+    handshake(
+        credentials,
+        &endpoint.host,
+        Bounded::new(tcp, deadline, primer.io_timeout),
+        deadline,
+    )
 }
 
-/// Checks local machine and current user certificate stores for the given fingerprints.
-#[cfg(windows)]
-pub(super) fn is_cert_trusted_locally(fingerprints: &[&str]) -> Result<bool> {
-    let decoded_fps: Vec<Vec<u8>> = fingerprints.iter().map(|s| decode_hex(s)).collect();
-    let fps_slices: Vec<&[u8]> = decoded_fps.iter().map(Vec::as_slice).collect();
-
-    // Helper to check if any certificate in a store matches one of our fingerprints.
-    let has_fingerprint = |store: &CertStore| -> Result<bool> {
-        for cert in store.certs() {
-            let fp = cert
-                .fingerprint(HashAlgorithm::sha1())
-                .map_err(PrimerError::CertStore)?;
-            if fps_slices.iter().any(|f| *f == fp.as_slice()) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-
-    // If a cert is in a "Disallowed" store, it is explicitly distrusted.
-    // We treat this as "not trusted" and should not attempt to prime it.
-    // We use `.ok()` to ignore errors if a store cannot be opened (e.g., permissions),
-    // which is a safe default (assume not present if un-checkable).
-    if let Some(store) = CertStore::open_local_machine("Disallowed").ok() {
-        if has_fingerprint(&store)? {
-            return Ok(false);
-        }
+pub(crate) fn prime_endpoints(primer: &Primer, endpoints: &[Endpoint]) -> Result<Outcome, Error> {
+    let deadline = net::deadline_after(primer.total_timeout);
+    if let Some(outcome) = run::precheck(&primer.skip_if_trusted, trust_state)? {
+        return Ok(outcome);
     }
-    if let Some(store) = CertStore::open_current_user("Disallowed").ok() {
-        if has_fingerprint(&store)? {
-            return Ok(false);
-        }
-    }
-
-    // Now check the trusted "ROOT" stores.
-    if let Some(store) = CertStore::open_local_machine("ROOT").ok() {
-        if has_fingerprint(&store)? {
-            return Ok(true);
-        }
-    }
-    if let Some(store) = CertStore::open_current_user("ROOT").ok() {
-        if has_fingerprint(&store)? {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
+    let credentials = credentials()?;
+    run::walk_endpoints(endpoints, deadline, |endpoint| {
+        run::run_endpoint(endpoint, deadline, net::resolve, |address| {
+            attempt(primer, &credentials, endpoint, address, deadline)
+        })
+    })
 }
 
-/// Decodes a hexadecimal string into a byte vector, ignoring non-hex characters.
-fn decode_hex(s: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(s.len() / 2);
-    let mut chars = s.chars().filter_map(|c| c.to_digit(16));
-    while let (Some(h), Some(l)) = (chars.next(), chars.next()) {
-        bytes.push((h as u8) << 4 | (l as u8));
+pub(crate) fn prime_stream<S: Read + Write>(
+    primer: &Primer,
+    server_name: &str,
+    stream: S,
+) -> Result<Outcome, Error> {
+    let deadline = net::deadline_after(primer.total_timeout);
+    if let Some(outcome) = run::precheck(&primer.skip_if_trusted, trust_state)? {
+        return Ok(outcome);
     }
-    bytes
-}
-
-#[cfg(test)]
-mod tests {
-    use super::decode_hex;
-
-    #[test]
-    fn parses_plain_hex() {
-        let v = decode_hex("CABD2A79A1076A31F21D253635CB039D4329A5E8");
-        assert_eq!(v.len(), 20);
-    }
-
-    #[test]
-    fn parses_colon_separated() {
-        let v = decode_hex("CA:BD:2A:79:A1:07:6A:31:F2:1D:25:36:35:CB:03:9D:43:29:A5:E8");
-        assert_eq!(v.len(), 20);
-    }
-
-    #[test]
-    fn case_insensitive() {
-        let a = decode_hex("abcd".repeat(10).as_str());
-        let b = decode_hex("ABCD".repeat(10).as_str());
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn parses_with_spaces_and_dashes() {
-        let v = decode_hex("CA BD-2A 79 A1 07 6A 31 F2 1D 25 36 35 CB 03 9D 43 29 A5 E8");
-        assert_eq!(v.len(), 20);
-    }
-
-    #[test]
-    fn odd_nibble_is_ignored() {
-        // 3 nibbles -> 1 byte (0x0A), last nibble ignored.
-        let v = decode_hex("A:B:C");
-        assert_eq!(v, vec![0xAB]);
+    let credentials = credentials()?;
+    let stream = Bounded::new(CallerStream(stream), deadline, primer.io_timeout);
+    match handshake(&credentials, server_name, stream, deadline) {
+        Attempt::Verdict(outcome) => Ok(outcome),
+        Attempt::Failed(error) => Err(error.with_endpoint(server_name.to_owned())),
     }
 }

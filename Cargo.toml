@@ -2,36 +2,35 @@
 name = "tls_root_primer"
 version = "0.1.6"
 edition = "2024"
-description = "Triggers Windows's automatic root certificate installation for Rust applications, fixing TLS issues on clean systems."
+rust-version = "1.100"
+description = "Lets Windows' automatic root update install the root a server's chain needs, for TLS clients (rustls and others) that verify chains themselves."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/xangelix/tls_root_primer"
 documentation = "https://docs.rs/tls_root_primer"
-keywords = ["tls", "certificate", "root", "prime", "rustls"]
-categories = [
-    "os::windows-apis",
-    "network-programming",
-    "security",
-    "development-tools",
-    "development-tools::debugging",
-]
+keywords = ["tls", "windows", "root-certificate", "schannel", "rustls"]
+categories = ["os::windows-apis", "network-programming", "cryptography"]
+include = ["/src/", "/tests/", "/examples/", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
-[features]
-# This feature enables the optional dependencies needed for doc generation on non-windows hosts.
-docs-only = ["dep:native-tls", "dep:schannel"]
-
-[dependencies]
-thiserror = "2"
-tracing = "0.1"
-
-# Optional just for doc generation on non-windows hosts
-native-tls = { version = "0.2", optional = true }
-schannel = { version = "0.1", optional = true }
-
+# Nothing on any other operating system: there the crate is a no-op with no
+# dependency at all.
 [target.'cfg(windows)'.dependencies]
-native-tls = "0.2"
-schannel = "0.1"
+# The Schannel handshake (its chain building is what fetches a missing root)
+# and the read-only certificate store queries. 0.1.31 is the first release
+# with no dependency of its own (its Windows bindings are generated in the
+# crate; earlier releases pulled windows-sys).
+schannel = "0.1.31"
 
 [package.metadata.docs.rs]
-# Tell docs.rs to activate the docs-only feature when building the documentation.
-all-features = true
+# The documentation that matters is the Windows build's. Built for Windows
+# by cross-compilation: no feature, no TLS stack on the docs builder.
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+
+[lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
