@@ -1,0 +1,118 @@
+# Formatting, clippy, tests and documentation on Linux and Windows, on the
+# minimum supported Rust version (Cargo.toml's rust-version) and on the latest
+# stable release, plus a packaging check.
+name: CI
+
+# Every push (a branch is checked before main moves to it), pull requests,
+# and by hand.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  RUSTUP_MAX_RETRIES: "10"
+  RUST_BACKTRACE: "1"
+  # The minimum supported Rust version (Cargo.toml's rust-version).
+  MSRV: "1.100.0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MSRV" --profile minimal --component rustfmt
+      - run: cargo +"$MSRV" fmt --all --check
+
+  clippy:
+    name: Clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MSRV" --profile minimal --component clippy
+      - run: cargo +"$MSRV" clippy --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }}, ${{ matrix.toolchain }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        toolchain: [msrv, stable]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          toolchain=${{ matrix.toolchain }}
+          [ "$toolchain" = msrv ] && toolchain=$MSRV
+          rustup toolchain install "$toolchain" --profile minimal
+          echo "TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      # The network tests (#[ignore]) are left out: they reach public servers
+      # and may make Windows install a root on the runner.
+      - run: cargo +"$TOOLCHAIN" test --all-targets
+      - run: cargo +"$TOOLCHAIN" test --doc
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MSRV" --profile minimal --target x86_64-pc-windows-msvc
+      # The Windows documentation, built as docs.rs builds it: cross-compiled,
+      # no feature.
+      - run: cargo +"$MSRV" doc --no-deps --target x86_64-pc-windows-msvc
+      - run: cargo +"$MSRV" doc --no-deps
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MSRV" --profile minimal
+      - run: cargo +"$MSRV" package
+      - run: cargo +"$MSRV" package --list
