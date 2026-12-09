@@ -11,6 +11,7 @@
 
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,7 +33,18 @@ fn no_such_root() -> Fingerprint {
     Fingerprint::from_bytes([0x5a; 32])
 }
 
-/// A port where nothing listens (bound, then released).
+/// Every test here that binds or frees a local port holds this lock: tests
+/// run in parallel, and Windows hands a just-freed ephemeral port to the next
+/// listener (its ports go nearly in sequence). A test that needs a port to
+/// stay free must not share the process with tests binding new ones; another
+/// process can still take it, so the refusal test retries on a fresh port.
+static PORTS: Mutex<()> = Mutex::new(());
+
+fn ports() -> MutexGuard<'static, ()> {
+    PORTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A port where nothing listens (bound, then released). Hold [`ports`].
 fn dead_port() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
     listener.local_addr().expect("address").port()
@@ -84,6 +96,7 @@ fn an_unknown_root_is_not_trusted() {
 
 #[test]
 fn a_trusted_root_skips_priming_without_connecting() {
+    let _ports = ports();
     // The endpoint is dead: reaching it would fail, so `AlreadyTrusted`
     // proves no connection was attempted.
     let outcome = quick()
@@ -96,19 +109,29 @@ fn a_trusted_root_skips_priming_without_connecting() {
 
 #[test]
 fn an_untrusted_root_primes() {
-    let error = quick()
-        .skip_if_trusted(no_such_root())
-        .prime("127.0.0.1", dead_port())
-        .expect_err("nothing listens");
-    assert_eq!(error.kind(), ErrorKind::Connect, "{error}");
-    assert!(
-        error.to_string().starts_with("connecting to 127.0.0.1:"),
-        "{error}"
-    );
+    let _ports = ports();
+    // A freed port another process took meanwhile answers the connect (the
+    // handshake then fails or times out): try another. Asserted on a port
+    // nothing listened on.
+    for _ in 0..5 {
+        let error = quick()
+            .skip_if_trusted(no_such_root())
+            .prime("127.0.0.1", dead_port())
+            .expect_err("nothing listens");
+        if error.kind() == ErrorKind::Connect {
+            assert!(
+                error.to_string().starts_with("connecting to 127.0.0.1:"),
+                "{error}"
+            );
+            return;
+        }
+    }
+    panic!("five freed ports in a row were taken by other listeners before the connect");
 }
 
 #[test]
 fn a_silent_server_is_bounded_by_the_io_timeout() {
+    let _ports = ports();
     let (_listener, address) = silent_server();
     let started = Instant::now();
     let error = quick()
@@ -128,18 +151,21 @@ fn a_silent_server_is_bounded_by_the_io_timeout() {
 
 #[test]
 fn a_server_that_hangs_up_is_a_handshake_error() {
+    let _ports = ports();
     let address = rude_server();
-    let error = quick()
-        .prime("localhost", address.port())
+    // The literal address (not `localhost`, whose `::1` nothing listens on):
+    // the one attempt reaches the server, which hangs up mid-handshake.
+    let error = Primer::new()
+        .total_timeout(Duration::from_secs(10))
+        .prime("127.0.0.1", address.port())
         .expect_err("no handshake");
-    assert!(
-        matches!(error.kind(), ErrorKind::Handshake | ErrorKind::Connect),
-        "{error}"
-    );
+    assert_eq!(error.kind(), ErrorKind::Handshake, "{error}");
+    assert_eq!(error.address(), Some(address));
 }
 
 #[test]
 fn the_total_timeout_holds_over_every_address() {
+    let _ports = ports();
     let (_listener, address) = silent_server();
     let started = Instant::now();
     let error = Primer::new()
@@ -168,6 +194,7 @@ fn an_unknown_name_does_not_resolve() {
 
 #[test]
 fn a_caller_stream_is_primed_over_and_bounded_by_its_own_limits() {
+    let _ports = ports();
     let (_listener, address) = silent_server();
     let stream = TcpStream::connect(address).expect("connects");
     stream

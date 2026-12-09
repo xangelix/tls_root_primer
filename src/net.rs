@@ -100,34 +100,70 @@ pub(crate) fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-/// Connect to one address within `connect_timeout` and the deadline.
+/// Connect to one address within `connect_timeout` and the deadline. When
+/// the deadline is the nearer limit, a time-out is the deadline's
+/// ([`timed_out`]) even if the socket's timer fired a tick early (Windows'
+/// timers have a resolution of about 16 ms).
 pub(crate) fn connect(
     address: SocketAddr,
     connect_timeout: Duration,
     deadline: Instant,
 ) -> io::Result<TcpStream> {
-    let budget = connect_timeout.min(remaining(deadline));
-    if budget.is_zero() {
+    let left = remaining(deadline);
+    if left.is_zero() {
         return Err(timed_out());
     }
-    TcpStream::connect_timeout(&address, budget)
+    let deadline_bound = left <= connect_timeout;
+    match TcpStream::connect_timeout(&address, connect_timeout.min(left)) {
+        Err(error) if deadline_bound && is_timeout(&error) => Err(timed_out()),
+        result => result,
+    }
 }
 
-/// The error a read, write or connect gets once the deadline passed.
+/// What the run's deadline cut short (inside an [`io::Error`] of kind
+/// [`io::ErrorKind::TimedOut`]).
+#[derive(Debug)]
+struct DeadlinePassed;
+
+impl std::fmt::Display for DeadlinePassed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the priming deadline passed")
+    }
+}
+
+impl std::error::Error for DeadlinePassed {}
+
+/// The error a read, write or connect gets once the deadline passed, or
+/// when the deadline was the limit that cut it short.
 pub(crate) fn timed_out() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "the priming deadline passed")
+    io::Error::new(io::ErrorKind::TimedOut, DeadlinePassed)
+}
+
+/// Whether `error` is the run's deadline ([`timed_out`]).
+pub(crate) fn is_deadline(error: &io::Error) -> bool {
+    matches!(error.get_ref(), Some(inner) if inner.is::<DeadlinePassed>())
+}
+
+/// A socket time-out: `TimedOut` on Windows, `WouldBlock` on Unix.
+fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
 }
 
 /// A stream whose time limits can be set before each operation.
 pub(crate) trait Timeouts {
-    /// Bound the next read or write to `limit` (never zero).
-    fn limit(&self, limit: Duration) -> io::Result<()>;
+    /// Bound the next read or write to `limit` (never zero). `true` when the
+    /// stream applies it, `false` when its limits are not this crate's.
+    fn limit(&self, limit: Duration) -> io::Result<bool>;
 }
 
 impl Timeouts for TcpStream {
-    fn limit(&self, limit: Duration) -> io::Result<()> {
+    fn limit(&self, limit: Duration) -> io::Result<bool> {
         self.set_read_timeout(Some(limit))?;
-        self.set_write_timeout(Some(limit))
+        self.set_write_timeout(Some(limit))?;
+        Ok(true)
     }
 }
 
@@ -135,8 +171,8 @@ impl Timeouts for TcpStream {
 pub(crate) struct CallerStream<S>(pub(crate) S);
 
 impl<S> Timeouts for CallerStream<S> {
-    fn limit(&self, _limit: Duration) -> io::Result<()> {
-        Ok(())
+    fn limit(&self, _limit: Duration) -> io::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -161,7 +197,9 @@ impl<S: Write> Write for CallerStream<S> {
 /// the stream's own limit is set to the smaller of the I/O timeout and the
 /// time left. With a [`TcpStream`] no single operation outlives the deadline;
 /// with a caller's stream, the caller's own limits bound the operation that
-/// is running when the deadline passes.
+/// is running when the deadline passes. When the deadline is the limit set
+/// on an operation, its time-out is reported as the deadline's
+/// ([`timed_out`]), even if the socket's timer fired a tick early.
 pub(crate) struct Bounded<S> {
     inner: S,
     deadline: Instant,
@@ -177,31 +215,44 @@ impl<S: Timeouts> Bounded<S> {
         }
     }
 
-    fn arm(&self) -> io::Result<()> {
+    /// Check the deadline and set the next operation's limit; `true` when
+    /// that limit is the deadline (it is nearer than the I/O timeout, and the
+    /// stream applies limits).
+    fn arm(&self) -> io::Result<bool> {
         let left = remaining(self.deadline);
         if left.is_zero() {
             return Err(timed_out());
         }
-        self.inner.limit(self.io_timeout.min(left))
+        let applied = self.inner.limit(self.io_timeout.min(left))?;
+        Ok(applied && left <= self.io_timeout)
+    }
+}
+
+/// An operation's result, its time-out reported as the deadline's when the
+/// deadline was its limit.
+fn settle<T>(deadline_bound: bool, result: io::Result<T>) -> io::Result<T> {
+    match result {
+        Err(error) if deadline_bound && is_timeout(&error) => Err(timed_out()),
+        result => result,
     }
 }
 
 impl<S: Timeouts + Read> Read for Bounded<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.arm()?;
-        self.inner.read(buf)
+        let bound = self.arm()?;
+        settle(bound, self.inner.read(buf))
     }
 }
 
 impl<S: Timeouts + Write> Write for Bounded<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.arm()?;
-        self.inner.write(buf)
+        let bound = self.arm()?;
+        settle(bound, self.inner.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.arm()?;
-        self.inner.flush()
+        let bound = self.arm()?;
+        settle(bound, self.inner.flush())
     }
 }
 
@@ -209,6 +260,7 @@ impl<S: Timeouts + Write> Write for Bounded<S> {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     fn v4(last: u8) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)), 443)
@@ -299,7 +351,19 @@ mod tests {
         );
     }
 
-    /// A local server that accepts and then says nothing.
+    /// Every test here that binds a local port holds this lock. The tests of
+    /// one binary run in parallel, and an operating system hands a port just
+    /// freed to the next listener (Windows' ephemeral ports go nearly in
+    /// sequence): a test that relies on a freed port staying free must not
+    /// share the process with tests binding new ones. Other processes can
+    /// still take a freed port: the refused-connection test retries then.
+    static PORTS: Mutex<()> = Mutex::new(());
+
+    fn ports() -> MutexGuard<'static, ()> {
+        PORTS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A local server that accepts and then says nothing. Hold [`ports`].
     fn silent_server() -> (TcpListener, SocketAddr) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let address = listener.local_addr().expect("address");
@@ -308,6 +372,7 @@ mod tests {
 
     #[test]
     fn a_silent_peer_times_out_at_the_io_timeout() {
+        let _ports = ports();
         let (_listener, address) = silent_server();
         let stream = connect(
             address,
@@ -329,17 +394,24 @@ mod tests {
             ),
             "{error:?}"
         );
+        // The I/O timeout, not the deadline, cut it short.
+        assert!(!is_deadline(&error), "{error:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
     fn a_silent_peer_times_out_at_the_deadline_when_it_comes_first() {
+        let _ports = ports();
         let (_listener, address) = silent_server();
         let deadline = Instant::now() + Duration::from_millis(300);
         let stream = connect(address, Duration::from_secs(5), deadline).expect("connects");
         let mut bounded = Bounded::new(stream, deadline, Duration::from_secs(60));
         let started = Instant::now();
-        let _ = bounded.read(&mut [0_u8; 8]).expect_err("nothing arrives");
+        // The deadline was the read's limit: its time-out is the deadline's,
+        // even when the socket's timer fires a tick early.
+        let error = bounded.read(&mut [0_u8; 8]).expect_err("nothing arrives");
+        assert!(is_deadline(&error), "{error:?}");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(10));
         // A socket's own timer may fire a tick before the deadline (Windows'
         // timers have a ~16 ms resolution): wait the deadline out, then
@@ -377,14 +449,48 @@ mod tests {
 
     #[test]
     fn a_refused_connection_is_an_io_error() {
-        let (listener, address) = silent_server();
-        drop(listener);
-        let error = connect(
-            address,
-            Duration::from_secs(5),
-            Instant::now() + Duration::from_secs(30),
-        )
-        .expect_err("nothing listens");
-        assert_ne!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+        let _ports = ports();
+        // A freed port may be taken by another process's listener before the
+        // connect: then the connect succeeds (to that listener) and another
+        // freed port is tried. Refusal is asserted on a port nothing listened
+        // on at the moment of the connect.
+        for _ in 0..5 {
+            let (listener, address) = silent_server();
+            drop(listener);
+            match connect(
+                address,
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
+            ) {
+                Ok(_someone_elses) => {}
+                Err(error) => {
+                    assert_ne!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+                    assert!(!is_deadline(&error), "{error:?}");
+                    return;
+                }
+            }
+        }
+        panic!("five freed ports in a row were taken by other listeners before the connect");
+    }
+
+    #[test]
+    fn only_a_time_out_the_deadline_bounded_is_the_deadlines() {
+        let would_block = || Err::<(), _>(io::Error::from(io::ErrorKind::WouldBlock));
+        let timed = || Err::<(), _>(io::Error::from(io::ErrorKind::TimedOut));
+        let refused = || Err::<(), _>(io::Error::from(io::ErrorKind::ConnectionRefused));
+        assert!(is_deadline(
+            &settle(true, would_block()).expect_err("bound")
+        ));
+        assert!(is_deadline(&settle(true, timed()).expect_err("bound")));
+        assert!(!is_deadline(
+            &settle(false, timed()).expect_err("not bound")
+        ));
+        assert_eq!(
+            settle(true, refused()).expect_err("not a time-out").kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert!(settle(true, Ok::<_, io::Error>(())).is_ok());
+        assert!(is_deadline(&timed_out()));
+        assert!(!is_deadline(&io::Error::from(io::ErrorKind::TimedOut)));
     }
 }

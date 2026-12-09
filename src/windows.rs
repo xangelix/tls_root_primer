@@ -184,7 +184,7 @@ fn handshake<S: Read + Write>(
         // not change it.
         (Err(_), Some(code)) => Attempt::Verdict(Outcome::from_verdict(code)),
         (Err(HandshakeError::Failure(error)), None) => {
-            let kind = if net::remaining(deadline).is_zero() {
+            let kind = if net::remaining(deadline).is_zero() || net::is_deadline(&error) {
                 ErrorKind::TimedOut
             } else {
                 ErrorKind::Handshake
@@ -210,7 +210,7 @@ fn attempt(
     let tcp = match net::connect(address, primer.connect_timeout, deadline) {
         Ok(tcp) => tcp,
         Err(error) => {
-            let kind = if net::remaining(deadline).is_zero() {
+            let kind = if net::remaining(deadline).is_zero() || net::is_deadline(&error) {
                 ErrorKind::TimedOut
             } else {
                 ErrorKind::Connect
